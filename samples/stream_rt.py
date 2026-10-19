@@ -18,7 +18,7 @@ Microphone input needs PyAudio (pip install PyAudio); a test audio file needs li
 The RT protocol on the stream websocket (login / connection are the same as StreamSTT):
     client -> {"token": ..., "type": "rt"}
     server -> {"type": "rt_settings_request", "options": ..., "defaults": ...}
-    client -> {"token": ..., "type": "rt_settings", "channels": [{id, lang, translate, target_lang, transcription_mode}]}
+    client -> {"token": ..., "type": "rt_settings", "channels": [{id, engine, lang, translate, target_lang, transcription_mode}]}
     server -> {"type": "rt_ready"} | {"type": "rt_error", "error": ...}
     client -> {"token", "id", "data", "channel"}     # audio, 16 kHz mono int16, base64
     server -> {"type": "rt_result", "channel", "seq", "transcript", "translation", "replace"?}
@@ -92,6 +92,8 @@ UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stream_rt_ui
 # it aborts the whole process. Every PyAudio()/terminate() (also inside Recorder.start/stop)
 # goes through this lock; the recording itself runs in parallel.
 PA_LOCK = threading.Lock()
+VIRTUAL_DEVICES = {"default", "sysdefault", "pipewire", "pulse", "dmix", "dsnoop", "jack"}
+MAX_DEVICE_INPUTS = 32  # more than this is a virtual device, not an audio interface
 
 
 def connect(on_message, on_close):
@@ -130,8 +132,8 @@ def connect(on_message, on_close):
 
 
 def find_microphone(name):
-    """PyAudio device index of the input device called `name` (None: the system default).
-    Indexes change when devices are plugged in / out, names don't."""
+    """(PyAudio device index, number of inputs) of the input device called `name` (None: the
+    system default). Indexes change when devices are plugged in / out, names don't."""
     with PA_LOCK:
         p = pyaudio.PyAudio()
         try:
@@ -139,11 +141,64 @@ def find_microphone(name):
                 for i in range(p.get_device_count()):
                     info = p.get_device_info_by_index(i)
                     if info["name"] == name and info.get("maxInputChannels", 0) > 0:
-                        return i
+                        return i, int(info["maxInputChannels"])
                 raise Exception(f"microphone not found: {name}")
-            return p.get_default_input_device_info()["index"]
+            info = p.get_default_input_device_info()
+            return info["index"], int(info.get("maxInputChannels", 1))
         finally:
             p.terminate()
+
+
+def parse_device(device):
+    """A channel's device: "name" (the device's first input) or "name#k" (input k, 1-based,
+    of a multi-input audio interface) -> (name, k)."""
+    name, sep, k = (device or "").rpartition("#")
+    if sep and k.isdigit() and int(k) > 0:
+        return name, int(k)
+    return device or "", 1
+
+
+class BleedGate:
+    """On a multi-input audio interface: silences a gated input while another input of the same
+    interface is much louder, so one speaker doesn't show on two channels (ported from
+    mixer_recorder - tuned on real hardware). RMS, not peak: peaks react to clicks."""
+
+    NOISE_FLOOR = 150  # below this RMS nobody is talking - never gate
+    MARGIN = 1.5  # another input must be this many times louder
+    # silence at once when another input dominates; open at once when this input dominates;
+    # otherwise open only after the other stopped dominating for a moment - speech dips
+    # between words would otherwise chop the words
+    RELEASE_HOLD_SECONDS = 0.8
+
+    def __init__(self, gated_inputs):
+        self.gated_inputs = set(gated_inputs)
+        self.gated = {}
+        self.release_since = {}
+
+    def silenced(self, levels):
+        """`levels`: {input: RMS} of this chunk, for the inputs in use -> the inputs to silence."""
+        now, out = time.monotonic(), set()
+        for k in self.gated_inputs:
+            if len(levels) < 2 or k not in levels:
+                continue
+            others = max(v for j, v in levels.items() if j != k)
+            if others > self.NOISE_FLOOR and others > levels[k] * self.MARGIN:
+                self.release_since.pop(k, None)
+                gated = True
+            elif levels[k] > self.NOISE_FLOOR and levels[k] > others * self.MARGIN:
+                self.release_since.pop(k, None)
+                gated = False  # this input is now the clearly louder one - open at once
+            elif self.gated.get(k):
+                since = self.release_since.setdefault(k, now)
+                gated = now - since < self.RELEASE_HOLD_SECONDS
+                if not gated:
+                    self.release_since.pop(k, None)
+            else:
+                gated = False
+            self.gated[k] = gated
+            if gated:
+                out.add(k)
+        return out
 
 
 class MeetingRecording:
@@ -322,8 +377,8 @@ class RTSession:
         settings = {"id": ch["id"], "lang": ch.get("lang") or None, "translate": translate,
                     "target_lang": (ch.get("target_lang") or None) if translate != "off" else None,
                     "transcription_mode": ch.get("transcription_mode") or "VERBATIM"}
-        # models - empty means the server's default
-        for key in ("transcribe_model", "uni_translation", "live_translate_model", "text_model"):
+        # engine (gemini | sumit) and models - empty means the server's default
+        for key in ("engine", "transcribe_model", "uni_translation", "live_translate_model", "text_model"):
             if ch.get(key):
                 settings[key] = ch[key]
         return settings
@@ -399,16 +454,21 @@ class RTSession:
                 print(f"send failed: {e}")  # the close callback starts the reconnect
 
     def start_audio(self):
-        # one reader per microphone (several channels may share one) and one per file
+        # one reader per device - several channels may share it, each on one of its inputs
+        # (a multi-input audio interface) - and one per file
         by_device = {}
+        gated = {}  # device -> inputs with the bleed gate on (any of their channels asked)
         for ch in self.channels:
             if ch.get("source") == "file":
                 threading.Thread(target=self.guard, args=(self.stream_file, ch["id"], ch.get("file") or TEST_AUDIO_FILE),
                                  daemon=True).start()
             else:
-                by_device.setdefault(ch.get("device") or "", []).append(ch["id"])
-        for device, channel_ids in by_device.items():
-            threading.Thread(target=self.guard, args=(self.stream_microphone, device, channel_ids),
+                name, k = parse_device(ch.get("device"))
+                by_device.setdefault(name, {}).setdefault(k, []).append(ch["id"])
+                if ch.get("amp_filter"):
+                    gated.setdefault(name, set()).add(k)
+        for device, inputs in by_device.items():
+            threading.Thread(target=self.guard, args=(self.stream_microphone, device, inputs, gated.get(device, ())),
                              daemon=True).start()
 
     def record(self, input_name, pcm):
@@ -453,25 +513,40 @@ class RTSession:
             time.sleep(max(0, start + (n + 1) * CHUNK_SECONDS - time.time()))
         self.publish({"type": "info", "text": f"[{channel_id}] end of file"})
 
-    def stream_microphone(self, device_name, channel_ids):
+    def stream_microphone(self, device_name, inputs, gated_inputs=()):
+        """`inputs`: {input number (1-based): [channel ids]} - each input of the device goes to
+        its own channels (and its own WAV). `gated_inputs`: inputs with the bleed gate on."""
         if pyaudio is None:
             raise Exception("PyAudio is not installed (pip install PyAudio)")
-        index = find_microphone(device_name)
-        # the device's own sample rate (hardware mics reject 16 kHz), converted to 16 kHz by
-        # the Recorder; norm=False: no per-chunk normalization (it would blow up background noise)
-        recorder = Recorder(buffer_sec=CHUNK_SECONDS, sr=None, out_sr=SR, norm=False)
+        index, available = find_microphone(device_name)
+        missing = [k for k in inputs if k > available]
+        if missing:
+            raise Exception(f"{device_name or 'the default microphone'} has {available} input(s) - "
+                            f"no input {', '.join(map(str, missing))}")
+        # open all its inputs (raw hardware devices reject a smaller channel count) at the
+        # device's own sample rate (hardware mics reject 16 kHz), converted to 16 kHz by the
+        # Recorder; norm=False: no per-chunk normalization (it would blow up background noise)
+        n_inputs = available if available <= MAX_DEVICE_INPUTS else max(inputs)
+        recorder = Recorder(buffer_sec=CHUNK_SECONDS, sr=None, out_sr=SR, norm=False, channels=n_inputs)
         with PA_LOCK:
             recorder.start(index)
+        base = device_name or "default_microphone"
+        gate = BleedGate(gated_inputs)
         try:
             while not self.stop_event.is_set():
                 pcm = recorder.safe_get()
                 if pcm is None:
                     time.sleep(0.05)
                     continue
-                for channel_id in channel_ids:
-                    self.send(channel_id, pcm)
-                self.record(device_name or "default_microphone", pcm)
-                self.publish_level(pcm)
+                rows = pcm.reshape(1, -1) if pcm.ndim == 1 else pcm  # (inputs, samples)
+                levels = {k: float(np.sqrt(np.mean(rows[k - 1].astype(np.float64) ** 2))) for k in inputs}
+                silenced = gate.silenced(levels)
+                for k, channel_ids in inputs.items():
+                    audio = np.zeros(rows.shape[1], np.int16) if k in silenced else np.ascontiguousarray(rows[k - 1])
+                    for channel_id in channel_ids:
+                        self.send(channel_id, audio)
+                    self.record(base if n_inputs == 1 else f"{base}_in{k}", audio)
+                self.publish_level(np.concatenate([rows[k - 1] for k in inputs]))
         finally:
             with PA_LOCK:
                 recorder.stop()
@@ -511,7 +586,8 @@ def server_options():
                 stt.stop_listening()
             if got.get("type") != "rt_settings_request":
                 raise Exception(got.get("error") or "no answer from the stream server (is realtime deployed there?)")
-            _server_options["value"] = got["options"]
+            # the engines the server offers are a per-channel choice too
+            _server_options["value"] = dict(got["options"], engine=got.get("engines") or [])
         return _server_options["value"]
 
 
@@ -523,12 +599,15 @@ def list_microphones():
     with PA_LOCK:
         p = pyaudio.PyAudio()
         try:
-            names = []
+            mics = {}
             for i in range(p.get_device_count()):
                 info = p.get_device_info_by_index(i)
-                if info.get("maxInputChannels", 0) > 0 and info["name"] not in names:
-                    names.append(info["name"])
-            return [{"name": n} for n in names]
+                if info.get("maxInputChannels", 0) > 0 and info["name"] not in mics:
+                    k = int(info["maxInputChannels"])
+                    # sound-server / virtual devices report dozens of "inputs" - not separate mics
+                    mics[info["name"]] = 1 if info["name"].lower() in VIRTUAL_DEVICES or k > MAX_DEVICE_INPUTS else k
+            # inputs > 1: an audio interface - each input can be its own channel ("name#k")
+            return [{"name": n, "inputs": k} for n, k in mics.items()]
         finally:
             p.terminate()
 
@@ -577,7 +656,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(page)
         elif self.path == "/devices":
             self.reply(200, {"microphones": list_microphones(), "env": "local" if LOCAL_TOKEN_URL else ENV,
-                             "test_file": os.path.basename(TEST_AUDIO_FILE) if TEST_AUDIO_FILE else None})
+                             "test_file": os.path.basename(TEST_AUDIO_FILE) if TEST_AUDIO_FILE else None,
+                             # what this sample adds to the page: the bleed gate on interface inputs
+                             "features": {"amp_filter": True}})
         elif self.path.startswith("/recording/"):
             # a file of the last saved meeting (names only - no paths)
             name = os.path.basename(urllib.parse.unquote(self.path[len("/recording/"):]))
