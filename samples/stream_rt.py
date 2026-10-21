@@ -13,7 +13,10 @@ screen ("שליחה למסך"). Pause stops sending audio, "סיום" ends the s
 transcript / SRT for download. Nothing is saved on the server - the settings are sent on
 every start (the page remembers them in this browser only).
 
-Microphone input needs PyAudio (pip install PyAudio); a test audio file needs librosa.
+Install: pip install "sumit-sdk[rt]" (microphones + audio files). On Linux first:
+    sudo apt install python3-dev build-essential portaudio19-dev libasound2-dev libsndfile1 pipewire-alsa
+(pipewire-alsa - or libasound2-plugins with PulseAudio - lets the sample reach Bluetooth / wireless
+headsets through the "default" / "pipewire" / "pulse" device; see the SDK README).
 
 The RT protocol on the stream websocket (login / connection are the same as StreamSTT):
     client -> {"token": ..., "type": "rt"}
