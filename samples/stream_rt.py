@@ -381,7 +381,8 @@ class RTSession:
                     "target_lang": (ch.get("target_lang") or None) if translate != "off" else None,
                     "transcription_mode": ch.get("transcription_mode") or "VERBATIM"}
         # engine (gemini | sumit) and models - empty means the server's default
-        for key in ("engine", "transcribe_model", "uni_translation", "live_translate_model", "text_model"):
+        for key in ("engine", "transcribe_model", "uni_translation", "live_translate_model", "text_model",
+                    "min_segment_sec"):
             if ch.get(key):
                 settings[key] = ch[key]
         return settings

@@ -47,6 +47,8 @@ class StreamRT(StreamSTT):
         transcription_mode  gemini: "VERBATIM" (fast, word by word) | "SMART" (cleaner, a bit slower)
         uni_translation     gemini one-way: "text" (transcribe + text model) | "live" (live-translate model)
         transcribe_model / live_translate_model / text_model   gemini models, from the server's options
+        min_segment_sec     sumit: shortest segment sent to the model, from options["sumit_min_segment_sec"]
+                            (e.g. 2 or 4 - longer is more accurate, a bit later on screen)
     What each engine accepts is in `server_options` after `open()` / `connect()`.
 
     Results (`on_result`) are the server's messages as is:
