@@ -1,8 +1,9 @@
 """Realtime (RT) transcription and translation over the stream websocket.
 
 Same login, token and server as StreamSTT, but a stateful session: the server keeps one live
-model session per channel (Gemini, or the Sumit model), so results arrive continuously instead
-of one reply per audio chunk.
+model session per channel (gen5, or the Sumit model), so results arrive continuously instead
+of one reply per audio chunk. For audio inputs, a ready session and the console page, see
+sumit_sdk.rt.
 
 Protocol (handled by StreamRT):
     client -> {"token", "type": "rt"}
@@ -11,11 +12,13 @@ Protocol (handled by StreamRT):
     server -> {"type": "rt_ready", "channels": [...]}  |  {"type": "rt_error", "error"}
     client -> {"token", "id", "data", "channel"}          # audio: 16 kHz mono int16 PCM, base64
     server -> {"type": "rt_result", ...} / {"type": "rt_error", "channel", "error"}
+    client -> {"token", "type": "rt_end"}                 # on close, if "rt_end" is in features
+    server -> {"type": "rt_result", ...} (the pending text), then {"type": "rt_ended"}
 
 Example:
     api = APIClient(cred_path, env)
     rt = StreamRT(api, on_result=print)
-    rt.connect([{"id": "hall", "engine": "gemini", "lang": "he-IL", "translate": "uni", "target_lang": "en"}])
+    rt.connect([{"id": "hall", "engine": "gen5", "lang": "he-IL", "translate": "uni", "target_lang": "en"}])
     rt.send_audio(pcm_bytes, channel="hall")    # repeatedly, ~0.5 s chunks
     rt.close()
 """
@@ -40,13 +43,13 @@ class StreamRT(StreamSTT):
 
     Channel settings (`connect` / `configure`), all optional except `id`:
         id                  the channel name - audio and results carry it
-        engine              "gemini" | "sumit" (the server's `engines`; default: the first)
-        lang                spoken language, e.g. "he-IL" (gemini: None = detect; sumit: Hebrew only)
-        translate           "off" | "uni" (lang -> target_lang) | "bi" (two-way, gemini only)
+        engine              "gen5" | "sumit" (the server's `engines`; default: the first)
+        lang                spoken language, e.g. "he-IL" (gen5: None = detect; sumit: Hebrew only)
+        translate           "off" | "uni" (lang -> target_lang) | "bi" (two-way, gen5 only)
         target_lang         the translation language, when translate is on
-        transcription_mode  gemini: "VERBATIM" (fast, word by word) | "SMART" (cleaner, a bit slower)
-        uni_translation     gemini one-way: "text" (transcribe + text model) | "live" (live-translate model)
-        transcribe_model / live_translate_model / text_model   gemini models, from the server's options
+        transcription_mode  gen5: "VERBATIM" (fast, word by word) | "SMART" (cleaner, a bit slower)
+        uni_translation     gen5 one-way: "text" (transcribe + text model) | "live" (live-translate model)
+        transcribe_model / live_translate_model / text_model   gen5 models, from the server's options
         min_segment_sec     sumit: shortest segment sent to the model, from options["sumit_min_segment_sec"]
                             (e.g. 2 or 4 - longer is more accurate, a bit later on screen)
     What each engine accepts is in `server_options` after `open()` / `connect()`.
@@ -54,9 +57,9 @@ class StreamRT(StreamSTT):
     Results (`on_result`) are the server's messages as is:
         {"type": "rt_result", "channel", "seq", "transcript": [{"segment": text}],
          "translation": {"text", "lang"} | None, "lang", "latency_ms", "replace": [seq, ...]?}
-    `replace` (gemini) - this result is a corrected version of the earlier results with those
-    seqs: show it instead of them. seq counts per channel session - it starts over after a
-    reconnect (and when `configure` changes the channel).
+    `replace` (gen5) - this result is a corrected version of the earlier results with those
+    seqs: show it instead of them. seq is unique per channel for the connection - it starts
+    over after a reconnect.
 
     Errors of a running channel go to `on_error` ({"type": "rt_error", "channel", "error"});
     the server retries that channel by itself when audio keeps coming.
@@ -66,6 +69,9 @@ class StreamRT(StreamSTT):
     gets "connected" / "reconnecting" / "closed".
     """
     _HANDSHAKE_TIMEOUT = 15
+    # close(): the longest wait for the server to emit the pending text (a Sumit segment
+    # still being transcribed, gen5's last sentence)
+    _END_TIMEOUT = 20
     _RECONNECT_DELAYS = (1, 2, 4, 8, 10)
 
     def __init__(self, api_instance, on_result: Callable[[dict], None],
@@ -98,6 +104,10 @@ class StreamRT(StreamSTT):
         """Connect and start the realtime handshake; returns the server's options (engines,
         options, defaults, max_channels). Then call `configure`."""
         self._closing = False
+        return self._open(timeout)
+
+    def _open(self, timeout):
+        # also used by the reconnect thread - which must never undo a close() (_closing)
         ret = self.start(reconnect=True)
         if ret.get("status_code") != 0:
             raise RTError(f"failed to get a stream token: {ret}")
@@ -116,6 +126,8 @@ class StreamRT(StreamSTT):
         reply = self._request({"type": "rt_settings", "channels": channels}, ("rt_ready", "rt_error"), timeout)
         if reply.get("type") == "rt_error":
             raise RTError(reply.get("error"))
+        if self._closing:
+            raise RTError("the session was closed")  # close() while a reconnect was configuring
         self._settings = channels
         self.channels = reply.get("channels")
         self._ready = True
@@ -131,10 +143,18 @@ class StreamRT(StreamSTT):
             self.close()
             raise
 
-    def close(self) -> None:
-        """End the session (the server flushes pending text and closes the channels)."""
+    def close(self, timeout: float = _END_TIMEOUT) -> None:
+        """End the session. The text still pending on the server (the last words) is
+        delivered to on_result first - this waits for it, up to `timeout` seconds (only on
+        servers that support it: "rt_end" in server_options["features"])."""
+        was_ready = self.connected
         self._closing = True
         self._ready = False
+        if was_ready and "rt_end" in ((self.server_options or {}).get("features") or ()):
+            try:
+                self._request({"type": "rt_end"}, ("rt_ended",), timeout)
+            except Exception as e:
+                logging.warning(f"the server did not confirm the end of the session: {e}")
         try:
             self.stop_listening()
         except Exception:
@@ -193,6 +213,8 @@ class StreamRT(StreamSTT):
         self.ws.send(json.dumps(dict(msg, token=self.session_token)))
         if not self._reply_event.wait(timeout):
             raise RTError("no answer from the stream server (is realtime available there?)")
+        if self._reply is None:  # _on_ws_close woke us up
+            raise RTError("the stream server closed the connection")
         return self._reply
 
     def _dispatch(self, msg: dict) -> None:
@@ -258,9 +280,16 @@ class StreamRT(StreamSTT):
                 old_ws, self.ws = self.ws, None
                 if old_ws:
                     old_ws.close()
-                self.open()
+                self._open(self._HANDSHAKE_TIMEOUT)
                 self.configure(self._settings)
                 logging.info("stream connection restored")
                 return
             except Exception as e:
+                if self._closing:
+                    # close() came while this attempt ran - it may have missed the new connection
+                    try:
+                        self.stop_listening()
+                    except Exception:
+                        pass
+                    return
                 logging.warning(f"reconnect attempt {attempt} failed: {e}")

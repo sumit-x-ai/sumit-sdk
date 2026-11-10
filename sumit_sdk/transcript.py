@@ -15,7 +15,7 @@ class SupportedModels:
     DEPRECAT_HEBREW_LEGAL = "hg2_legal"
     DEPRECAT_HEBREW_SUBTITLES = "hg2_subs"
     DEPRECAT_HEBREW_INTERVIEW = "hg2_interview"
-    GEMINI = "gemini"
+    GEN5 = "gen5"
 
 
 class SupportedDiarization:

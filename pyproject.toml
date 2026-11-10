@@ -47,8 +47,13 @@ stream = ["librosa"]
 rt = ["sumit-sdk[audio,stream]"]
 
 [tool.setuptools.packages.find]
-# sumit_sdk and its sub packages (sumit_sdk.utils holds the recorders)
+# sumit_sdk and its sub packages (sumit_sdk.utils holds the recorders, sumit_sdk.rt the
+# realtime console)
 include = ["sumit_sdk*"]
+
+[tool.setuptools.package-data]
+# the Sumit Live console page
+"sumit_sdk.rt" = ["static/*.html"]
 
 [tool.setuptools_scm]
 local_scheme = "no-local-version"

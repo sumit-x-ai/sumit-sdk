@@ -47,7 +47,7 @@ The base install covers the API clients. Streaming and microphones need extras:
 |---|---|---|
 | `stream` | `pip install "sumit-sdk[stream]"` | `StreamSTT` and `StreamRT` (streaming transcription; adds librosa for audio files) |
 | `audio` | `pip install "sumit-sdk[audio]"` | recording from microphones (`sumit_sdk.utils.audio_helper.Recorder`) |
-| `rt` | `pip install "sumit-sdk[rt]"` | both: realtime transcription / translation from microphones (`samples/stream_rt.py`) |
+| `rt` | `pip install "sumit-sdk[rt]"` | both: realtime transcription / translation from microphones - `sumit_sdk.rt` (audio inputs, `LiveSession`, the `Console` page); see `samples/stream_rt.py` |
 
 From a git checkout, use the same extras: `pip install ".[rt]"`.
 
