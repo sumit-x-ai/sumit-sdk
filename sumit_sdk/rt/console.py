@@ -9,12 +9,19 @@ page remembers its settings in the browser only.
     from sumit_sdk.rt import Console
     Console(APIClient("api-sa.json", env="prod")).run()
 
+Several servers, switched on the page (the server row of "מצב מערכת") - each logs in on first
+use:
+
+    Console(servers={"Prod IL": lambda: APIClient("api-sa-prod-il.json", env="il"),
+                     "Prod Frankfurt": lambda: APIClient("api-sa-prod.json", env="prod")}).run()
+
 Endpoints (used by the page, static/console.html):
     GET  /            the page
-    GET  /devices     input devices, the test file, what this console offers (features)
-    GET  /options     what the server offers per channel (engines, models)
-    GET  /events      server-sent events: the session's events (see LiveSession)
+    GET  /devices     input devices, the test file, the servers, what this console offers (features)
+    GET  /options     what the current server offers per channel (engines, models)
+    GET  /events      server-sent events: the session's events (see LiveSession), {"type": "server"}
     POST /start {channels}, /pause, /resume, /stop, /discard
+    POST /server {server}   switch the server (not while a session is running)
 """
 import json
 import logging
@@ -32,23 +39,36 @@ PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "conso
 
 class Console:
     """`api`: a logged-in APIClient - or pass `make_stream` (see session.stream_factory /
-    local_stream_factory) instead. `test_file`: an audio file offered as an extra input, for
-    testing without a microphone. `env`: a label shown on the page."""
+    local_stream_factory) instead - or `servers`: {name: login} to switch between servers on
+    the page, where login() returns an APIClient (called on the server's first use);
+    `server` is the one to start with (default: the first). `test_file`: an audio file offered
+    as an extra input, for testing without a microphone. `env`: a label shown on the page."""
 
-    def __init__(self, api=None, port=8090, host="127.0.0.1", test_file=None, make_stream=None, env=None):
-        if make_stream is None:
-            if api is None:
-                raise ValueError("pass an APIClient (api) or make_stream")
-            make_stream = stream_factory(api)
-        self.make_stream = make_stream
+    def __init__(self, api=None, port=8090, host="127.0.0.1", test_file=None, make_stream=None, env=None,
+                 servers=None, server=None):
+        self.servers = dict(servers or {})
+        self._streams = {}  # server name -> make_stream, once logged in
+        if self.servers:
+            self.server = next(iter(self.servers)) if server is None else server
+            if self.server not in self.servers:
+                raise ValueError(f"unknown server: {server}")
+            self.make_stream = None
+            self.env = self.server
+        else:
+            if make_stream is None:
+                if api is None:
+                    raise ValueError("pass an APIClient (api), make_stream or servers")
+                make_stream = stream_factory(api)
+            self.make_stream = make_stream
+            self.server = None
+            self.env = env or getattr(api, "_env", None) or "local"
         self.host, self.port = host, port
         self.test_file = test_file
-        self.env = env or getattr(api, "_env", None) or "local"
         self.session = None
         self.lock = threading.Lock()
         self.listeners = []  # one queue per open page
         self.listeners_lock = threading.Lock()
-        self._options = None
+        self._options = {}  # server name (None: the only one) -> its options
         self._server = None
 
     @property
@@ -65,20 +85,45 @@ class Console:
     def devices(self):
         return {"microphones": list_devices(), "env": self.env,
                 "test_file": os.path.basename(self.test_file) if self.test_file else None,
+                "servers": list(self.servers), "server": self.server,
                 # what this console adds to the page: the bleed gate on interface inputs
                 "features": {"amp_filter": True}}
 
+    def _stream_factory(self):
+        """The current server's make_stream - logs in to it on first use (call with the lock)."""
+        if not self.servers:
+            return self.make_stream
+        name = self.server
+        if name not in self._streams:
+            api = self.servers[name]()
+            # APIClient logs a failed login and goes on without a token - the server would then
+            # answer every call with "You don't have a permission"
+            if getattr(api, "token", True) is None:
+                raise RuntimeError(f"login to {name} failed - check its credentials file")
+            self._streams[name] = stream_factory(api)
+        return self._streams[name]
+
     def options(self):
-        """The server's per-channel choices - asked once, then cached."""
+        """The current server's per-channel choices - asked once per server, then cached."""
         with self.lock:
-            if self._options is None:
-                self._options = server_options(self.make_stream)
-            return self._options
+            if self.server not in self._options:
+                self._options[self.server] = server_options(self._stream_factory())
+            return self._options[self.server]
+
+    def set_server(self, name):
+        """Switches to another of `servers` - not while a session is running."""
+        if name not in self.servers:
+            raise ValueError(f"unknown server: {name}")
+        with self.lock:
+            if self.session is not None:
+                raise RuntimeError("stop the session before switching the server")
+            self.server = self.env = name
+        self.publish({"type": "server", "server": name})
 
     def start(self, channels):
         with self.lock:
             self._stop_session()
-            session = LiveSession(self.make_stream, channels, self.publish, test_file=self.test_file)
+            session = LiveSession(self._stream_factory(), channels, self.publish, test_file=self.test_file)
             try:
                 session.start()
             except Exception:
@@ -190,6 +235,14 @@ def _handler(console):
                 self.reply(200, {"ok": True, "recording": None})  # this console doesn't record
             elif self.path == "/discard":
                 self.reply(200, {"ok": True})  # nothing is kept, nothing to discard
+            elif self.path == "/server":
+                try:
+                    console.set_server(body.get("server"))
+                except ValueError as e:
+                    return self.reply(400, {"error": str(e)})
+                except RuntimeError as e:
+                    return self.reply(409, {"error": str(e)})
+                self.reply(200, {"ok": True, "server": console.server})
             else:
                 self.reply(404, {"error": "not found"})
 
