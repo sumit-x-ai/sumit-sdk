@@ -13,7 +13,7 @@ Several servers, switched on the page (the server row of "מצב מערכת") - 
 use:
 
     Console(servers={"Prod IL": lambda: APIClient("api-sa-prod-il.json", env="il"),
-                     "Prod Frankfurt": lambda: APIClient("api-sa-prod.json", env="prod")}).run()
+                     "Prod Frankfurt": lambda: APIClient("api-sa-prod.json", env="frankfurt")}).run()
 
 Endpoints (used by the page, static/console.html):
     GET  /            the page

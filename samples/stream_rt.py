@@ -38,8 +38,12 @@ SERVERS = {
         "credentials": "api-sa-prod-il.json",  # your Sumit API credential file for prod IL
     },
     "Prod Frankfurt": {
-        "api": "prod",  # api.sumit-labs.com / stream.sumit-labs.com
-        "credentials": "api-sa-prod.json",  # your Sumit API credential file for prod Frankfurt
+        "api": "frankfurt",  # api.frankfurt.sumit-labs.com / stream.frankfurt.sumit-labs.com
+        "credentials": "api-sa-prod-frankfurt.json",  # your Sumit API credential file for prod Frankfurt
+    },
+    "Prod": {
+        "api": "prod",  # api.sumit-labs.com / stream.sumit-labs.com (europe-west1)
+        "credentials": "api-sa-prod.json",  # your Sumit API credential file for prod
     },
     "Dev": {
         "api": "https://api.sumit-labs-dev.com",
