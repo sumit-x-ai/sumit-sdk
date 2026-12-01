@@ -58,6 +58,11 @@ OPEN_BROWSER = True
 # optional: an audio file offered as an extra input ("קובץ בדיקה") - for testing without a mic
 TEST_AUDIO_FILE = None  # e.g. "/path/to/recording.wav"
 
+# preview: offer proofreading (הגהה, channel setting format="proofread") on the page even before
+# the server lists it - a server that doesn't support it yet ignores it (no formatted text comes back)
+FORMAT_PREVIEW = bool(os.environ.get("RT_FORMAT_PREVIEW"))
+PREVIEW_OPTIONS = {"format": ["off", "proofread"]} if FORMAT_PREVIEW else None
+
 # development only - a local stream server stack instead of dev / prod: stream tokens come
 # from its token endpoint, no login
 LOCAL_TOKEN_URL = os.environ.get("RT_LOCAL_TOKEN_URL")  # e.g. http://localhost:8080/api/token
@@ -83,14 +88,14 @@ def login(server):
 def main():
     if LOCAL_TOKEN_URL:
         console = Console(make_stream=local_stream_factory(LOCAL_TOKEN_URL, LOCAL_WS_URL), port=UI_PORT,
-                          test_file=TEST_AUDIO_FILE, env="local")
+                          test_file=TEST_AUDIO_FILE, env="local", preview_options=PREVIEW_OPTIONS)
     else:
         servers = {name: login(server) for name, server in SERVERS.items() if os.path.exists(credentials(server))}
         if not servers:
             files = ", ".join(server["credentials"] for server in SERVERS.values())
             raise SystemExit(f"no credential file found - put one of these next to stream_rt.py: {files}")
         console = Console(servers=servers, server=SERVER if SERVER in servers else next(iter(servers)),
-                          port=UI_PORT, test_file=TEST_AUDIO_FILE)
+                          port=UI_PORT, test_file=TEST_AUDIO_FILE, preview_options=PREVIEW_OPTIONS)
     console.run(open_browser=OPEN_BROWSER)
 
 

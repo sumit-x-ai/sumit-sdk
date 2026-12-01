@@ -42,10 +42,14 @@ class Console:
     local_stream_factory) instead - or `servers`: {name: login} to switch between servers on
     the page, where login() returns an APIClient (called on the server's first use);
     `server` is the one to start with (default: the first). `test_file`: an audio file offered
-    as an extra input, for testing without a microphone. `env`: a label shown on the page."""
+    as an extra input, for testing without a microphone. `env`: a label shown on the page.
+    `preview_options`: per-channel choices to offer even when the server doesn't list them yet,
+    e.g. {"format": ["off", "proofread"]} - for trying a feature before the server has it (a
+    server that doesn't know a setting ignores it); the server's own list always wins."""
 
     def __init__(self, api=None, port=8090, host="127.0.0.1", test_file=None, make_stream=None, env=None,
-                 servers=None, server=None):
+                 servers=None, server=None, preview_options=None):
+        self.preview_options = dict(preview_options or {})
         self.servers = dict(servers or {})
         self._streams = {}  # server name -> make_stream, once logged in
         if self.servers:
@@ -107,7 +111,7 @@ class Console:
         """The current server's per-channel choices - asked once per server, then cached."""
         with self.lock:
             if self.server not in self._options:
-                self._options[self.server] = server_options(self._stream_factory())
+                self._options[self.server] = {**self.preview_options, **server_options(self._stream_factory())}
             return self._options[self.server]
 
     def set_server(self, name):

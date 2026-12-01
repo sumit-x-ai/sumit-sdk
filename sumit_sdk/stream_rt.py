@@ -12,6 +12,7 @@ Protocol (handled by StreamRT):
     server -> {"type": "rt_ready", "channels": [...]}  |  {"type": "rt_error", "error"}
     client -> {"token", "id", "data", "channel"}          # audio: 16 kHz mono int16 PCM, base64
     server -> {"type": "rt_result", ...} / {"type": "rt_error", "channel", "error"}
+    server -> {"type": "rt_formatted", "channel", "seq", "formatted"}   # with format "proofread"
     client -> {"token", "type": "rt_end"}                 # on close, if "rt_end" is in features
     server -> {"type": "rt_result", ...} (the pending text), then {"type": "rt_ended"}
 
@@ -52,11 +53,20 @@ class StreamRT(StreamSTT):
         transcribe_model / live_translate_model / text_model   gen5 models, from the server's options
         min_segment_sec     sumit: shortest segment sent to the model, from options["sumit_min_segment_sec"]
                             (e.g. 2 or 4 - longer is more accurate, a bit later on screen)
+        format              "off" | "proofread" (הגהה): every result's transcript, proofread to the
+                            courts' writing style (digits, dates, ש"ח, exhibits ת/1, abbreviations),
+                            follows it in an "rt_formatted" message. Hebrew only. Offered only if the
+                            server lists it in options["format"] (a server that doesn't know it
+                            ignores the setting)
     What each engine accepts is in `server_options` after `open()` / `connect()`.
 
     Results (`on_result`) are the server's messages as is:
         {"type": "rt_result", "channel", "seq", "transcript": [{"segment": text}],
          "translation": {"text", "lang"} | None, "lang", "latency_ms", "replace": [seq, ...]?}
+        {"type": "rt_formatted", "channel", "seq", "formatted": {"text", "format"}}
+    `rt_formatted` (format "proofread" only) - the proofread transcript of the rt_result with that
+    seq, sent after it (the transcript never waits for it); none when proofreading failed. One
+    for a result a later `replace` already dropped can be ignored.
     `replace` (gen5) - this result is a corrected version of the earlier results with those
     seqs: show it instead of them. seq is unique per channel for the connection - it starts
     over after a reconnect.
@@ -224,7 +234,7 @@ class StreamRT(StreamSTT):
             self._expect_types = ()
             self._reply = msg
             self._reply_event.set()
-        elif msg_type == "rt_result":
+        elif msg_type in ("rt_result", "rt_formatted"):
             self._call(self.on_result, msg)
         elif msg_type == "rt_error":
             if self.on_error:

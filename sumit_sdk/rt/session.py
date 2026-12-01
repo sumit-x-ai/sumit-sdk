@@ -19,7 +19,7 @@ from .audio import DeviceCapture, FileCapture, input_level, parse_device
 
 # what a channel may send to the server (a page channel's other fields are for the page)
 SERVER_FIELDS = ("engine", "lang", "translate", "target_lang", "transcription_mode", "uni_translation",
-                 "transcribe_model", "live_translate_model", "text_model", "min_segment_sec")
+                 "transcribe_model", "live_translate_model", "text_model", "min_segment_sec", "format")
 
 
 def stream_factory(api, **stream_kwargs):
@@ -91,6 +91,9 @@ class LiveSession:
         {"type": "status", "text": "connecting..." | "live" | "reconnecting"}
         {"type": "result", "gen", "channel", "seq", "replace", "lang", "text", "translation",
          "translation_lang", "latency_ms"}     - gen: connection number (seq restarts with it)
+        {"type": "formatted", "gen", "channel", "seq", "text"}
+                                               - the proofread text of result `seq` (format
+                                                 "proofread"), after that result
         {"type": "level", "value": 0..1}       - input level, for a meter
         {"type": "error" | "info", "text"}
     """
@@ -185,6 +188,10 @@ class LiveSession:
         self.publish({"type": "error", "text": f"[{channel}] {msg.get('error')}" if channel else msg.get("error")})
 
     def _on_result(self, msg):
+        if msg.get("type") == "rt_formatted":
+            self.publish({"type": "formatted", "gen": self.gen, "channel": msg["channel"], "seq": msg["seq"],
+                          "text": (msg.get("formatted") or {}).get("text")})
+            return
         translation = msg.get("translation") or {}
         self.publish({"type": "result", "gen": self.gen, "channel": msg["channel"], "seq": msg["seq"],
                       "replace": msg.get("replace", []), "lang": msg.get("lang"),
