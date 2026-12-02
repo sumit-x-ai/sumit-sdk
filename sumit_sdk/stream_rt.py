@@ -66,7 +66,9 @@ class StreamRT(StreamSTT):
         {"type": "rt_formatted", "channel", "seq", "formatted": {"text", "format"}}
     `rt_formatted` (format "proofread" only) - the proofread transcript of the rt_result with that
     seq, sent after it (the transcript never waits for it); none when proofreading failed. One
-    for a result a later `replace` already dropped can be ignored.
+    for a result a later `replace` already dropped can be ignored. Its text may hold new lines
+    ("\n", also at its start or end): a dictated new paragraph, or a decision's title on a line
+    of its own.
     `replace` (gen5) - this result is a corrected version of the earlier results with those
     seqs: show it instead of them. seq is unique per channel for the connection - it starts
     over after a reconnect.
