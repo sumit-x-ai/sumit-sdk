@@ -18,6 +18,7 @@ class StreamSTT(BaseWrapper):
     _URL = {
         "prod": "wss://stream.sumit-labs.com:443",
         "tenants": "wss://stream.{tenant}.sumit-labs.com",
+        "aws": "wss://stream.il-aws.sumit-ai.com"
     }
     _SR = 16000
     # Monitoring thresholds: if more than _STALL_COUNT audio chunks have been
