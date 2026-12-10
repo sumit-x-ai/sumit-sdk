@@ -40,20 +40,13 @@ Github = "https://github.com/sumit-x-ai/sumit-sdk"
 [project.optional-dependencies]
 # microphone recording (sumit_sdk.utils): PyAudio needs the PortAudio library, pyalsaaudio (Linux
 # only) the ALSA headers - see README
-audio = ["PyAudio", "pyalsaaudio; sys_platform == 'linux'", "scipy"]
+audio = ["PyAudio", "pyalsaaudio; sys_platform == 'linux'"]
 # streaming (StreamSTT, StreamRT): audio files are read with librosa
 stream = ["librosa"]
-# realtime (StreamRT) with microphones, as in samples/stream_rt.py
-rt = ["sumit-sdk[audio,stream]"]
 
 [tool.setuptools.packages.find]
-# sumit_sdk and its sub packages (sumit_sdk.utils holds the recorders, sumit_sdk.rt the
-# realtime console)
+# sumit_sdk and its sub packages (sumit_sdk.utils holds the recorders)
 include = ["sumit_sdk*"]
-
-[tool.setuptools.package-data]
-# the Sumit Live console page
-"sumit_sdk.rt" = ["static/*.html"]
 
 [tool.setuptools_scm]
 local_scheme = "no-local-version"
