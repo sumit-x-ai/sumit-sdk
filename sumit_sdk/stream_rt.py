@@ -5,9 +5,12 @@ model session per channel (gen5, or the Sumit model), so results arrive continuo
 of one reply per audio chunk. See samples/stream_rt.py.
 
 Protocol (handled by StreamRT):
+    client -> {"token", "type": "rt", "channels": [{id, engine, lang, translate, ...}]}
+    server -> {"type": "rt_ready", "channels": [...]}  |  {"type": "rt_error", "error"}
+  or, to get the server's options first (open() + configure(); also older servers):
     client -> {"token", "type": "rt"}
     server -> {"type": "rt_settings_request", "engines", "options", "defaults", "max_channels"}
-    client -> {"token", "type": "rt_settings", "channels": [{id, engine, lang, translate, ...}]}
+    client -> {"token", "type": "rt_settings", "channels": [...]}
     server -> {"type": "rt_ready", "channels": [...]}  |  {"type": "rt_error", "error"}
     client -> {"token", "id", "data", "channel"}          # audio: 16 kHz mono int16 PCM, base64
     server -> {"type": "rt_result", ...} / {"type": "rt_error", "channel", "error"}
@@ -64,7 +67,8 @@ class StreamRT(StreamSTT):
                             changed). Offered only if the server lists it in options["voice_commands"], for the
                             engines in options["voice_commands_engines"] (missing: sumit only) -
                             not with the live-translate model
-    What each engine accepts is in `server_options` after `open()` / `connect()`.
+    What each engine accepts is in `server_options` after `open()` (a short connection, e.g. to
+    build menus) - `connect()` starts the session in one message, without asking for them.
 
     Results (`on_result`) are the server's messages as is:
         {"type": "rt_result", "channel", "seq", "transcript": [{"segment": text}],
@@ -133,6 +137,7 @@ class StreamRT(StreamSTT):
         self.channels = None  # the settings last accepted by the server (rt_ready)
         self._settings = None  # the settings last requested
         self._ready = False
+        self._one_step = False  # the server answered the one-step handshake (so it has rt_end)
         self._closing = False
         self._msg_id = 0
         self._lock = threading.Lock()
@@ -154,12 +159,22 @@ class StreamRT(StreamSTT):
 
     # --- session ------------------------------------------------------------------------
     def open(self, timeout: float = _HANDSHAKE_TIMEOUT) -> dict:
-        """Connect and start the realtime handshake; returns the server's options (engines,
-        options, defaults, max_channels). Then call `configure`."""
+        """Connect and ask the server what it offers; returns its options (engines, options,
+        defaults, max_channels). Then call `configure` - or `close`, to only read the options.
+        To start a session with known settings, `connect` does it in one step."""
         self._closing = False
         return self._open(timeout)
 
     def _open(self, timeout):
+        self._open_socket(timeout)
+        reply = self._request({"type": "rt"}, ("rt_settings_request", "rt_error"), timeout)
+        if reply.get("type") == "rt_error":
+            raise RTError(reply.get("error"))
+        self.server_options = reply
+        self._one_step = False
+        return reply
+
+    def _open_socket(self, timeout):
         # also used by the reconnect thread - which must never undo a close() (_closing)
         ret = self.start(reconnect=True)
         if ret.get("status_code") != 0:
@@ -169,16 +184,14 @@ class StreamRT(StreamSTT):
         if not (self.ws and self.ws.sock and self.ws.sock.connected):
             raise RTError(f"could not connect to {self.url}")
         self._start_workers()
-        reply = self._request({"type": "rt"}, ("rt_settings_request", "rt_error"), timeout)
-        if reply.get("type") == "rt_error":
-            raise RTError(reply.get("error"))
-        self.server_options = reply
-        return reply
 
     def configure(self, channels: List[dict], timeout: float = _HANDSHAKE_TIMEOUT) -> List[dict]:
         """Set (or change) the channels. Only channels whose settings changed are restarted.
         Returns the channels as the server accepted them; raises RTError on bad settings."""
         reply = self._request({"type": "rt_settings", "channels": channels}, ("rt_ready", "rt_error"), timeout)
+        return self._accepted(channels, reply)
+
+    def _accepted(self, channels, reply):
         if reply.get("type") == "rt_error":
             raise RTError(reply.get("error"))
         if self._closing:
@@ -190,18 +203,34 @@ class StreamRT(StreamSTT):
         return self.channels
 
     def connect(self, channels: List[dict], timeout: float = _HANDSHAKE_TIMEOUT) -> List[dict]:
-        """`open` + `configure`."""
-        self.open(timeout)
+        """Connect and start the session with these channels, in one message:
+        {"type": "rt", "channels"} -> rt_ready (returns the channels as the server accepted
+        them) | rt_error (raises RTError). A server without the one-step handshake answers
+        rt_settings_request instead - then the channels follow in rt_settings."""
+        self._closing = False
+        self._open_socket(timeout)
         try:
-            return self.configure(channels, timeout)
+            return self._start_session(channels, timeout)
         except Exception:
             self.close()
             raise
 
+    def _start_session(self, channels, timeout):
+        reply = self._request({"type": "rt", "channels": channels},
+                              ("rt_ready", "rt_error", "rt_settings_request"), timeout)
+        if reply.get("type") == "rt_settings_request":  # an older server: the two-step handshake
+            self.server_options = reply
+            self._one_step = False
+            return self.configure(channels, timeout)
+        # a server with the one-step handshake (newer than rt_end - it has it)
+        self._one_step = reply.get("type") == "rt_ready"
+        return self._accepted(channels, reply)
+
     def close(self, timeout: float = _END_TIMEOUT) -> None:
         """End the session. The text still pending on the server (the last words) is
         delivered to on_result first - this waits for it, up to `timeout` seconds (only on
-        servers that support it: "rt_end" in server_options["features"])."""
+        servers that support it: "rt_end" in server_options["features"], or a server that
+        took the one-step handshake)."""
         was_ready = self.connected
         self._closing = True
         self._ready = False
@@ -209,7 +238,7 @@ class StreamRT(StreamSTT):
             # the last audio did not go out - the network stalled: no end handshake on it
             logging.warning("the stream connection stalled - closing it without the pending text")
             was_ready = False
-        if was_ready and "rt_end" in ((self.server_options or {}).get("features") or ()):
+        if was_ready and (self._one_step or "rt_end" in ((self.server_options or {}).get("features") or ())):
             try:
                 self._request({"type": "rt_end"}, ("rt_ended",), timeout)
             except Exception as e:
@@ -432,8 +461,8 @@ class StreamRT(StreamSTT):
                 old_ws, self.ws = self.ws, None
                 if old_ws:
                     old_ws.close()
-                self._open(self._HANDSHAKE_TIMEOUT)
-                self.configure(self._settings)
+                self._open_socket(self._HANDSHAKE_TIMEOUT)
+                self._start_session(self._settings, self._HANDSHAKE_TIMEOUT)
                 logging.info("stream connection restored")
                 return
             except Exception as e:
