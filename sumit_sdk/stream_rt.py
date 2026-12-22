@@ -7,15 +7,10 @@ of one reply per audio chunk. See samples/stream_rt.py.
 Protocol (handled by StreamRT):
     client -> {"token", "type": "rt", "channels": [{id, engine, lang, translate, ...}]}
     server -> {"type": "rt_ready", "channels": [...]}  |  {"type": "rt_error", "error"}
-  or, to get the server's options first (open() + configure(); also older servers):
-    client -> {"token", "type": "rt"}
-    server -> {"type": "rt_settings_request", "engines", "options", "defaults", "max_channels"}
-    client -> {"token", "type": "rt_settings", "channels": [...]}
-    server -> {"type": "rt_ready", "channels": [...]}  |  {"type": "rt_error", "error"}
     client -> {"token", "id", "data", "channel"}          # audio: 16 kHz mono int16 PCM, base64
     server -> {"type": "rt_result", ...} / {"type": "rt_error", "channel", "error"}
     server -> {"type": "rt_formatted", "channel", "seq", "formatted"}   # with format "proofread"
-    client -> {"token", "type": "rt_end"}                 # on close, if "rt_end" is in features
+    client -> {"token", "type": "rt_end"}                 # on close
     server -> {"type": "rt_result", ...} (the pending text), then {"type": "rt_ended"}
 
 Example:
@@ -38,6 +33,28 @@ import numpy as np
 from sumit_sdk.stream_stt import StreamSTT
 
 
+# What a channel may choose (the first item of each list is the default) - for menus. The server
+# no longer sends it: this is the list of the server's code (stream_ws, realtime_engines) with
+# its default config - a deployment may offer less (e.g. no gen5) or other models; settings it
+# doesn't take are refused on connect (RTError).
+RT_OPTIONS = {
+    "engine": ["gen5", "sumit"],
+    "translate": ["off", "uni", "bi"],
+    "transcription_mode": ["VERBATIM", "SMART"],
+    "format": ["off", "proofread"],
+    "voice_commands": ["off", "on"],
+    "voice_commands_engines": ["sumit"],
+    # gen5
+    "uni_translation": ["text"],
+    "transcribe_model": ["gen5-transcribe"],
+    "text_model": ["gen5-text"],
+    # sumit
+    "sumit_langs": ["he"],
+    "sumit_min_segment_sec": [2.0, 4.0],
+    "sumit_max_segment_sec": [8.0],
+}
+
+
 class RTError(Exception):
     """The server refused the realtime session or its settings."""
 
@@ -47,28 +64,24 @@ class StreamRT(StreamSTT):
 
     Channel settings (`connect` / `configure`), all optional except `id`:
         id                  the channel name - audio and results carry it
-        engine              "gen5" | "sumit" (the server's `engines`; default: the first)
+        engine              "gen5" | "sumit" (default: gen5)
         lang                spoken language, e.g. "he-IL" (gen5: None = detect; sumit: Hebrew only)
         translate           "off" | "uni" (lang -> target_lang) | "bi" (two-way, gen5 only)
         target_lang         the translation language, when translate is on
         transcription_mode  gen5: "VERBATIM" (fast, word by word) | "SMART" (cleaner, a bit slower)
         uni_translation     gen5 one-way: "text" (transcribe + text model) | "live" (live-translate model)
-        transcribe_model / live_translate_model / text_model   gen5 models, from the server's options
-        min_segment_sec     sumit: shortest segment sent to the model, from options["sumit_min_segment_sec"]
+        transcribe_model / live_translate_model / text_model   gen5 models (RT_OPTIONS)
+        min_segment_sec     sumit: shortest segment sent to the model, RT_OPTIONS["sumit_min_segment_sec"]
                             (e.g. 2 or 4 - longer is more accurate, a bit later on screen)
         format              "off" | "proofread" (הגהה): every result's transcript, proofread to the
                             courts' writing style (digits, dates, ש"ח, exhibits ת/1, abbreviations),
-                            follows it in an "rt_formatted" message. Hebrew only. Offered only if the
-                            server lists it in options["format"] (a server that doesn't know it
-                            ignores the setting)
+                            follows it in an "rt_formatted" message. Hebrew only
         voice_commands      "off" | "on": the operator edits the channel's text by voice -
                             "סאמיט" and then מחק מילה / מחק משפט / מחק שורה / בטל. The command is not
                             written; the edit comes as an rt_result with "replace" (the results it
-                            changed). Offered only if the server lists it in options["voice_commands"], for the
-                            engines in options["voice_commands_engines"] (missing: sumit only) -
-                            not with the live-translate model
-    What each engine accepts is in `server_options` after `open()` (a short connection, e.g. to
-    build menus) - `connect()` starts the session in one message, without asking for them.
+                            changed). The sumit engine only (RT_OPTIONS["voice_commands_engines"])
+    The choices, for menus: RT_OPTIONS. `connect()` starts the session in one message; settings
+    the server doesn't take raise RTError.
 
     Results (`on_result`) are the server's messages as is:
         {"type": "rt_result", "channel", "seq", "transcript": [{"segment": text}],
@@ -133,11 +146,9 @@ class StreamRT(StreamSTT):
         self.on_status = on_status
         self.auto_reconnect = auto_reconnect
         self.ignore_ssl = ignore_ssl
-        self.server_options = None  # the server's rt_settings_request: engines, options, defaults
         self.channels = None  # the settings last accepted by the server (rt_ready)
         self._settings = None  # the settings last requested
         self._ready = False
-        self._one_step = False  # the server answered the one-step handshake (so it has rt_end)
         self._closing = False
         self._msg_id = 0
         self._lock = threading.Lock()
@@ -158,22 +169,6 @@ class StreamRT(StreamSTT):
         self._failed_ws = None  # the connection a send failed on (logged once)
 
     # --- session ------------------------------------------------------------------------
-    def open(self, timeout: float = _HANDSHAKE_TIMEOUT) -> dict:
-        """Connect and ask the server what it offers; returns its options (engines, options,
-        defaults, max_channels). Then call `configure` - or `close`, to only read the options.
-        To start a session with known settings, `connect` does it in one step."""
-        self._closing = False
-        return self._open(timeout)
-
-    def _open(self, timeout):
-        self._open_socket(timeout)
-        reply = self._request({"type": "rt"}, ("rt_settings_request", "rt_error"), timeout)
-        if reply.get("type") == "rt_error":
-            raise RTError(reply.get("error"))
-        self.server_options = reply
-        self._one_step = False
-        return reply
-
     def _open_socket(self, timeout):
         # also used by the reconnect thread - which must never undo a close() (_closing)
         ret = self.start(reconnect=True)
@@ -186,12 +181,10 @@ class StreamRT(StreamSTT):
         self._start_workers()
 
     def configure(self, channels: List[dict], timeout: float = _HANDSHAKE_TIMEOUT) -> List[dict]:
-        """Set (or change) the channels. Only channels whose settings changed are restarted.
-        Returns the channels as the server accepted them; raises RTError on bad settings."""
-        reply = self._request({"type": "rt_settings", "channels": channels}, ("rt_ready", "rt_error"), timeout)
-        return self._accepted(channels, reply)
-
-    def _accepted(self, channels, reply):
+        """Change the channels of a connected session (the same message as `connect`). Only
+        channels whose settings changed are restarted. Returns the channels as the server
+        accepted them; raises RTError on bad settings."""
+        reply = self._request({"type": "rt", "channels": channels}, ("rt_ready", "rt_error"), timeout)
         if reply.get("type") == "rt_error":
             raise RTError(reply.get("error"))
         if self._closing:
@@ -205,32 +198,18 @@ class StreamRT(StreamSTT):
     def connect(self, channels: List[dict], timeout: float = _HANDSHAKE_TIMEOUT) -> List[dict]:
         """Connect and start the session with these channels, in one message:
         {"type": "rt", "channels"} -> rt_ready (returns the channels as the server accepted
-        them) | rt_error (raises RTError). A server without the one-step handshake answers
-        rt_settings_request instead - then the channels follow in rt_settings."""
+        them) | rt_error (raises RTError)."""
         self._closing = False
         self._open_socket(timeout)
         try:
-            return self._start_session(channels, timeout)
+            return self.configure(channels, timeout)
         except Exception:
             self.close()
             raise
 
-    def _start_session(self, channels, timeout):
-        reply = self._request({"type": "rt", "channels": channels},
-                              ("rt_ready", "rt_error", "rt_settings_request"), timeout)
-        if reply.get("type") == "rt_settings_request":  # an older server: the two-step handshake
-            self.server_options = reply
-            self._one_step = False
-            return self.configure(channels, timeout)
-        # a server with the one-step handshake (newer than rt_end - it has it)
-        self._one_step = reply.get("type") == "rt_ready"
-        return self._accepted(channels, reply)
-
     def close(self, timeout: float = _END_TIMEOUT) -> None:
         """End the session. The text still pending on the server (the last words) is
-        delivered to on_result first - this waits for it, up to `timeout` seconds (only on
-        servers that support it: "rt_end" in server_options["features"], or a server that
-        took the one-step handshake)."""
+        delivered to on_result first - this waits for it, up to `timeout` seconds."""
         was_ready = self.connected
         self._closing = True
         self._ready = False
@@ -238,7 +217,7 @@ class StreamRT(StreamSTT):
             # the last audio did not go out - the network stalled: no end handshake on it
             logging.warning("the stream connection stalled - closing it without the pending text")
             was_ready = False
-        if was_ready and (self._one_step or "rt_end" in ((self.server_options or {}).get("features") or ())):
+        if was_ready:
             try:
                 self._request({"type": "rt_end"}, ("rt_ended",), timeout)
             except Exception as e:
@@ -462,7 +441,7 @@ class StreamRT(StreamSTT):
                 if old_ws:
                     old_ws.close()
                 self._open_socket(self._HANDSHAKE_TIMEOUT)
-                self._start_session(self._settings, self._HANDSHAKE_TIMEOUT)
+                self.configure(self._settings, self._HANDSHAKE_TIMEOUT)
                 logging.info("stream connection restored")
                 return
             except Exception as e:

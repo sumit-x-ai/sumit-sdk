@@ -57,8 +57,8 @@ rt.connect([{
     # "min_segment_sec": 2,            # sumit: shortest speech segment sent to the model - 2 or 4 (longer: more accurate, a bit later)
     # "format": "proofread",           # "off" | "proofread" (הגהה, Hebrew): each fragment's proofread text follows in an rt_formatted message
 }])
-# what the server offers for each setting (engines, languages, models, format...):
-# print(rt.server_options["options"])
+# the choices for each setting (engines, languages, models, format...):
+# from sumit_sdk.stream_rt import RT_OPTIONS; print(RT_OPTIONS)
 
 # send audio: 16 kHz mono int16 PCM (bytes, or a numpy array), ~0.5 s chunks, in real time - as from a microphone
 audio, _ = librosa.load("/tmp/1.wav", sr=16000, mono=True)  # any audio file librosa reads
