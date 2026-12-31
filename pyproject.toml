@@ -6,12 +6,12 @@ build-backend = "setuptools.build_meta"
 name = "sumit_sdk"
 dynamic = ["version"]
 authors = [
-    { name="Sumit-AI", email="shlomi@sumit-ai.com" },
+    { name = "Sumit-AI", email = "shlomi@sumit-ai.com" },
 ]
 description = "SDK to communicate with sumit API"
 readme = "README.md"
 requires-python = ">=3.8"
-license = "BSD-3-Clause" 
+license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 classifiers = [
     "Development Status :: 3 - Alpha",

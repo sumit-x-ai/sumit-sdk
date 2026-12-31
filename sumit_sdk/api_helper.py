@@ -7,6 +7,7 @@ import logging
 API_URL = {
     "prod": "https://api.sumit-labs.com",
     "tenants": "https://api.{tenant}.sumit-labs.com",
+    "aws": "https://api.il-aws.sumit-ai.com",
 }
 
 class APIEPS:
