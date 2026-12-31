@@ -26,6 +26,10 @@ class StreamSTT(BaseWrapper):
     _STALL_COUNT = 3
     _STALL_TIMEOUT = 20
     _MONITOR_INTERVAL = 1
+    # the stream token request: (connect, read) seconds
+    _AUTH_TIMEOUT = (10, 20)
+    # stop_listening(): the longest wait for the connection's thread to end
+    _JOIN_TIMEOUT = 10
 
     def __init__(self, api_instance, message_callback: Callable[[dict], None], stream_url=None, monitor_process=True) -> None:
         """
@@ -151,7 +155,7 @@ class StreamSTT(BaseWrapper):
         if not self.session_token or reconnect:
             req = {}
             try:
-                response = self.api.safe_call(StreamSTT._START_EP, req)
+                response = self.api.safe_call(StreamSTT._START_EP, req, raise_on_failure=True, timeout=self._AUTH_TIMEOUT)
                 if response.status_code != 200:
                     return {
                         "status_code": response.status_code,
@@ -255,12 +259,18 @@ class StreamSTT(BaseWrapper):
                 Thread(target=self._reconnect, daemon=True).start()
                 return
 
-    def listen(self, ignore_ssl=False, on_error_callback=None, on_close_callback=None) -> None:
+    def listen(self, ignore_ssl=False, on_error_callback=None, on_close_callback=None, timeout=None,
+               ping_interval=0, ping_timeout=None) -> None:
         """
         Start listening to a WebSocket server.
 
+        Args:
+            timeout (float | None): the longest wait for the connection to open (None: forever).
+            ping_interval, ping_timeout (float): ping the server every ping_interval seconds, and drop
+                the connection when no pong came within ping_timeout - finds a dead network (0: off).
+
         Raises:
-            Exception: If the session token is not initialized.
+            Exception: If the session token is not initialized, or the connection did not open in time.
         """
         if not self.session_token:
             raise Exception("Session token is not initialized")
@@ -276,15 +286,19 @@ class StreamSTT(BaseWrapper):
             on_open=self._on_open,
         )
         kwargs = {}
+        if ping_interval:
+            kwargs.update(ping_interval=ping_interval, ping_timeout=ping_timeout)
         if ignore_ssl:
-            kwargs = {
-                'sslopt': {
+            kwargs['sslopt'] = {
                 "cert_reqs": ssl.CERT_NONE,  # Ignores certificate verification requirement
                 "check_hostname": False      # Ignores hostname checking (useful for self-signed IPs/hostnames)
-            }}
+            }
         self._listener_thread = Thread(target=self.ws.run_forever, daemon=True, kwargs=kwargs)
         self._listener_thread.start()
-        self._listen_event.wait()  # Wait for WebSocket connection to open
+        if not self._listen_event.wait(timeout):  # Wait for WebSocket connection to open
+            ws, self.ws = self.ws, None  # its thread is left to fail on its own (it may be stuck in connect)
+            ws.close()
+            raise Exception(f"timed out connecting to {self.url}")
         if self.monitor_process:
             with self._pending_lock:
                 self._pending_audio.clear()
@@ -304,7 +318,7 @@ class StreamSTT(BaseWrapper):
         if self.ws:
             self.ws.close()
         if self._listener_thread and self._listener_thread.is_alive():
-            self._listener_thread.join()
+            self._listener_thread.join(self._JOIN_TIMEOUT)
         if self.monitor_process:
             if (
                 self._monitor_thread

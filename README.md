@@ -38,3 +38,23 @@ using `setup.py` installation with: `python setup.py install` is depracted and n
 #### Install on Windows  
 installation of: PyAudio, pyalsaaudio may failed in Windows. In this case the installation of all required library will failed. So in this case please install the required packages via pip: 
 ```pip install -r requirements.txt```  
+
+### Optional features
+
+The base install covers the API clients. Streaming and microphones need extras:
+
+| Extra | Install | For |
+|---|---|---|
+| `stream` | `pip install "sumit-sdk[stream]"` | `StreamSTT` and `StreamRT` (streaming / realtime transcription and translation; adds librosa for audio files) - see `samples/stream_rt.py` |
+| `audio` | `pip install "sumit-sdk[audio]"` | recording from microphones (`sumit_sdk.utils.audio_helper.Recorder`) |
+
+From a git checkout, use the same extras: `pip install ".[stream]"`.
+
+**Linux:** microphone recording needs these system packages before `pip install`, because PyAudio
+and pyalsaaudio are built against them:
+
+```sh
+sudo apt install python3-dev build-essential portaudio19-dev libasound2-dev libsndfile1
+```
+
+**Windows / macOS:** pyalsaaudio is Linux only and is skipped.

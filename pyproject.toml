@@ -38,11 +38,15 @@ Homepage = "https://www.sumit-x.com"
 Github = "https://github.com/sumit-x-ai/sumit-sdk"
 
 [project.optional-dependencies]
-audio = ["PyAudio", "pyalsaaudio"]
+# microphone recording (sumit_sdk.utils): PyAudio needs the PortAudio library, pyalsaaudio (Linux
+# only) the ALSA headers - see README
+audio = ["PyAudio", "pyalsaaudio; sys_platform == 'linux'"]
+# streaming (StreamSTT, StreamRT): audio files are read with librosa
+stream = ["librosa"]
 
-[tool.setuptools]
-packages = ["sumit_sdk", "sumit_sdk.utils"] # Or use find:
-# packages = { find = {} }
+[tool.setuptools.packages.find]
+# sumit_sdk and its sub packages (sumit_sdk.utils holds the recorders)
+include = ["sumit_sdk*"]
 
 [tool.setuptools_scm]
 local_scheme = "no-local-version"
