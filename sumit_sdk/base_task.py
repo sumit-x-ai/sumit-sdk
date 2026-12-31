@@ -9,6 +9,7 @@ class TaskOperations:
     TRANSLATE_SUBS = 'translate_subtitles'
     SUMMARY_API = 'summarize'
     ANALYZE_API = 'transcript_analyze'
+    PROFILE = 'profiles'
 
 class BaseTask(BaseWrapper):
     """
